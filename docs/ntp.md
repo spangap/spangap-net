@@ -75,6 +75,7 @@ and a **Last NTP sync** row (`ntp.last_sync`).
 |---|---|
 | `sys.time.valid` | `1` once the clock is past 2025-01-01. |
 | `ntp.last_sync` | Local-time string of the last successful SNTP sync this boot. |
+| `sys.time.disciplined` | Per-boot counter bumped on every successful sync: a live authority just validated the clock. An RTC chip (spangap/rtc) mirrors the system clock while bumps are fresh and keeps time from its crystal once they go stale. |
 
 ### Command keys (read, self-clearing)
 

@@ -53,9 +53,17 @@ static void updateTimeValid() {
 
 /* SNTP sync notification: lwIP calls this after a successful poll sets the
  * clock. Flip sys.time.valid so subscribers (e.g. the lcd status-bar clock)
- * react without polling. Runs on the tcpip task context. */
+ * react without polling. Runs on the tcpip task context.
+ *
+ * A sync is also a live time authority validating the clock, so it bumps the
+ * per-boot sys.time.disciplined counter the way a GNSS receiver does: an RTC
+ * chip mirrors the system clock while bumps are fresh and keeps it from its
+ * own crystal once they go stale. NTP is inhibited while GNSS is the
+ * authority, so the two never bump it at once. */
 static void ntpSyncNotify(struct timeval*) {
+  static int disciplineSeq = 0;
   updateTimeValid();
+  storageSet("sys.time.disciplined", ++disciplineSeq);
   /* Finished local-time string for the settings "Last NTP sync" row (and the
    * visible effect of the sync-now button). Ephemeral: absent until the first
    * sync of a boot. */
