@@ -147,6 +147,7 @@ Defaults are seeded into `s.net.*` on first boot.
 | `s.net.mdns.<service>` | — | One advertised service per entry, seeded by whoever serves it, never by net. The value is a literal port or the name of the key holding the live one, resolved on every advertise — spangap-web seeds `http`/`https` as `s.net.http_port` / `s.net.https_port`, so the advertisement is whatever the web server is actually configured for. |
 | `s.net.dns.fqdn` | `""` | Public FQDN (set by [duckdns](../../duckdns) / [acme](../../acme); read by services that need the external name). |
 | `s.net.wifi.enable` | `1` | Master radio switch. Setting `0` brings WiFi down live and survives reboot. |
+| `s.net.wifi.tx_power_qdbm` | `CONFIG_SPANGAP_NET_WIFI_TX_POWER_QDBM` (`0`) | Transmit-power ceiling in quarter-dBm (8..84; `34` = 8.5 dBm), applied every time the radio starts and live on change. `0` leaves the driver's maximum. A board whose radio only associates reliably below full power sets the Kconfig default. |
 | `s.net.wifi.ap.ssid` | `<hostname>_<MAC last 2 bytes>` | AP SSID — computed per-device on first boot so a fleet doesn't present identical APs (e.g. `reticulous_dcbc`). User-editable after. |
 | `s.net.wifi.ap.pass` | `""` | AP password (`""` = open network). |
 | `s.net.wifi.ap.ip` | `192.168.1.1` | AP gateway IP. |

@@ -44,12 +44,13 @@ The task owns:
   ≤16) — every active relayed connection, inbound or dialed. Sixteen because a
   node serving one of its ports to a handful of peers holds that many sockets on
   its own, beside the web UI's and the CLI's.
-- **The 4 KB PSRAM proxy buffer** (`netProxyBuf`), allocated in task context so
-  heap accounting attributes it to net, plus a **per-client 4 KB staging buffer**
-  (`net_client_t::txBuf`, allocated once at task start) holding an ITS→socket
-  remainder the kernel wouldn't accept — which is why the client-slot setup in
-  `netAcceptOne`/`netOnDialConnect` assigns field-wise, never by aggregate
-  (that would zero `txBuf`).
+- **The proxy buffer** (`netProxyBuf`, `SPANGAP_NET_RELAY_TXBUF` bytes),
+  allocated in task context so heap accounting attributes it to net, plus a
+  **per-client staging buffer** of the same size (`net_client_t::txBuf`)
+  holding an ITS→socket remainder the kernel wouldn't accept. A slot holds its
+  staging buffer only while it holds a connection: `netAcceptOne` and
+  `netOnDialConnect` allocate it (refusing the connection when they cannot),
+  and every close path frees it, so idle slots cost no heap.
 
 `netInit()` runs on the auto-init dispatcher (main_task). Anything that must
 outlive `app_main` — the storage subscriptions, the core-port registration — is
@@ -86,6 +87,13 @@ Command flags (`cmdUp` / `cmdDown` / `cmdConnect…`) are set by the aux handler
 touching state directly.
 
 ## 3. The TCP socket relay
+
+Server fds join the read set only while a client slot
+(`SPANGAP_NET_MAX_CLIENTS`) is free, and a TLS server fd only while the TLS
+record-buffer pool (`SPANGAP_TLS_BUF_POOL`, spangap-core's `tlsBufPoolFree()`)
+has a buffer free. Otherwise new connections wait in the kernel's listen
+backlog and the next pass (the select timeout's beat) looks again, so no
+handshake is paid for a session that could not be set up.
 
 `netPollOnce()` does one unified `select()` over all server fds and all client
 fds, then:

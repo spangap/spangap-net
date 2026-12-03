@@ -210,13 +210,30 @@ static void wifiNetifInit() {
   esp_event_handler_register(IP_EVENT, IP_EVENT_GOT_IP6, &wifi_event_handler, nullptr);
 }
 
+/* Transmit-power ceiling in quarter-dBm (s.net.wifi.tx_power_qdbm); 0 leaves
+ * the driver's own maximum. Some boards' radios only associate reliably below
+ * full power. The driver forgets the ceiling on deinit, so every start
+ * reapplies it; a change while the radio is up applies at once. */
+static void wifiApplyTxPower() {
+  int q = storageGetInt("s.net.wifi.tx_power_qdbm", CONFIG_SPANGAP_NET_WIFI_TX_POWER_QDBM);
+  if (q <= 0) return;
+  if (q < 8) q = 8;
+  if (q > 84) q = 84;
+  esp_err_t e = esp_wifi_set_max_tx_power((int8_t)q);
+  if (e == ESP_OK) info("wifi tx power capped at %d.%02d dBm\n", q / 4, (q % 4) * 25);
+}
+
 static void wifiHwStart(wifi_mode_t mode = WIFI_MODE_STA) {
   wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
   esp_wifi_init(&cfg);
   esp_wifi_set_storage(WIFI_STORAGE_RAM);
   esp_wifi_set_mode(mode);
   esp_wifi_start();
+  wifiApplyTxPower();
   esp_sleep_enable_wifi_wakeup();
+  info("wifi started (internal heap %u free, %u largest block)\n",
+       (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+       (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
 }
 
 /** Number of configured STA networks (from s.net.wifi.nets array). */
@@ -472,7 +489,7 @@ static void staNetOrder(const char* csv) {
  * without repeating itself every scan cycle.
  *
  * `net scan` prints this cache; it starts no scan of its own. */
-#define SCAN_CACHE_MAX 64
+#define SCAN_CACHE_MAX CONFIG_SPANGAP_NET_SCAN_CACHE
 struct scan_seen_t {
   char   ssid[33];
   int8_t rssi;      /* loudest this network has been, not the latest */
@@ -1125,6 +1142,7 @@ static void netTaskFn(void* arg) {
 
   /* Net's own config: re-open endpoints when ports/host change. */
   storageSubscribeChanges("s.net.", ON_CHANGE {
+    if (strcmp(key, "s.net.wifi.tx_power_qdbm") == 0) wifiApplyTxPower();
     if (!netIsUp()) return;
     fireEvent(NET_EV_CFG_CHANGED, key);
     epOpenAll();
@@ -2409,7 +2427,7 @@ void netInit() {
 
   readySem = xSemaphoreCreateBinary();
   wifiConnectedSem = xSemaphoreCreateBinary();
-  netHandle = spawnTask(netTaskFn, "net", 8192, nullptr, 2, 0);
+  netHandle = spawnTask(netTaskFn, "net", CONFIG_SPANGAP_STACK_NET, nullptr, 2, 0);
   xSemaphoreTake(readySem, portMAX_DELAY);  /* wait until task is running */
 }
 

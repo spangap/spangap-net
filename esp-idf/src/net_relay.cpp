@@ -96,7 +96,9 @@ void setUpstream(bool up) {
 
 /* NET_MAX_ENDPOINTS is net.h's — a caller of netPublicPorts() sizes its array
  * from it. */
-#define NET_MAX_CLIENTS   16
+#define NET_MAX_CLIENTS   CONFIG_SPANGAP_NET_MAX_CLIENTS
+/* Per-client ITS→socket staging and the socket→ITS read bite. */
+#define NET_RELAY_TXBUF   CONFIG_SPANGAP_NET_RELAY_TXBUF
 
 struct net_endpoint_t {
     TaskHandle_t task;
@@ -121,7 +123,8 @@ struct net_client_t {
     int itsHandle;    /* ITS client handle (-1 = inactive) */
     int epIdx;
     TaskHandle_t serverTask;
-    /* ITS→socket staging (PSRAM, 4096, allocated once at init). Bytes
+    /* ITS→socket staging (NET_RELAY_TXBUF), held only while the slot holds a
+     * connection: allocated on accept or dial, freed on close. Bytes
      * consumed from ITS but not yet accepted by the kernel wait here
      * across loop passes; [txOff, txLen) is the unsent remainder. The fd
      * joins the select() write set only while data is pending, so a peer
@@ -139,7 +142,7 @@ static int netEpCount = 0;
  * once per poll pass and never from inside the walk over netEps. */
 static bool netPortsDirty = false;
 static net_client_t netClients[NET_MAX_CLIENTS];
-static uint8_t* netProxyBuf;  /* 4096 bytes, PSRAM */
+static uint8_t* netProxyBuf;  /* NET_RELAY_TXBUF bytes */
 
 
 static net_endpoint_t* epFindByKey(const char* nvsKey) {
@@ -280,14 +283,20 @@ int netPublicPorts(net_public_port_t* out, int max) {
     return n;
 }
 
+static void netClientRelease(net_client_t& c) {
+    free(c.txBuf);
+    c.txBuf = nullptr;
+    c.txLen = 0;
+    c.txOff = 0;
+}
+
 static void netClientClose(net_client_t& c) {
     if (c.itsHandle >= 0) { itsDisconnect(c.itsHandle); c.itsHandle = -1; }
     if (c.tlsConn) tlsClose(c.tlsConn);
     else if (c.fd >= 0) close(c.fd);
     c.fd = -1;
     c.tlsConn = nullptr;
-    c.txLen = 0;
-    c.txOff = 0;
+    netClientRelease(c);
 }
 
 void epCloseAll() {
@@ -307,6 +316,8 @@ static void netAcceptOne(int ei, int fd, tls_conn_t* conn, struct sockaddr_in* p
     for (int i = 0; i < NET_MAX_CLIENTS; i++)
         if (netClients[i].fd < 0) { ci = i; break; }
     if (ci < 0) { if (conn) tlsClose(conn); else close(fd); return; }
+    uint8_t* txBuf = (uint8_t*)gp_alloc(NET_RELAY_TXBUF);
+    if (!txBuf) { if (conn) tlsClose(conn); else close(fd); return; }
     net_connect_t cd = { 0, (uint8_t)(conn ? 1 : 0), {} };
     ip_addr_set_ip4_u32_val(cd.clientAddr, peer->sin_addr.s_addr);
     /* 1 s, not 100 ms: the backend (e.g. [web]) shares core 1 with storage and
@@ -316,13 +327,11 @@ static void netAcceptOne(int ei, int fd, tls_conn_t* conn, struct sockaddr_in* p
      * dead backend. */
     int h = itsConnectByTaskHandle(ep.task, ep.itsPort, &cd, sizeof(cd),
                                     pdMS_TO_TICKS(1000), -1, nullptr, netItsDisconnect);
-    if (h < 0) { if (conn) tlsClose(conn); else close(fd); return; }
-    /* Field-wise, NOT aggregate: an aggregate assignment would zero txBuf,
-     * the staging buffer allocated once at task start. */
+    if (h < 0) { free(txBuf); if (conn) tlsClose(conn); else close(fd); return; }
     net_client_t& nc = netClients[ci];
     nc.fd = fd; nc.tlsConn = conn; nc.itsHandle = h;
     nc.epIdx = ei; nc.serverTask = ep.task;
-    nc.txLen = 0; nc.txOff = 0;
+    nc.txBuf = txBuf; nc.txLen = 0; nc.txOff = 0;
 }
 
 /* Unified select on all server fds + client fds, then accept + proxy */
@@ -336,8 +345,21 @@ void netPollOnce() {
     int maxFd = -1;
     bool held = false;
 
-    for (int i = 0; i < netEpCount; i++) {
+    /* Listen only while a client slot is free. With every slot taken a new
+     * connection waits in the kernel's listen backlog — no accept, so no TLS
+     * handshake paid for a connection that would then be dropped — and the
+     * first pass after a slot frees accepts it. A browser's connect timeout
+     * is tens of seconds; a web keep-alive releases its slot within
+     * WEB_KEEPALIVE_MS. */
+    bool slotFree = false;
+    for (int i = 0; i < NET_MAX_CLIENTS && !slotFree; i++)
+        if (netClients[i].fd < 0) slotFree = true;
+    /* Likewise a TLS listener while the TLS record-buffer pool is empty: the
+     * session could not be set up, and the select timeout's beat looks again. */
+    bool tlsRoom = tlsBufPoolFree() != 0;
+    for (int i = 0; slotFree && i < netEpCount; i++) {
         int sfd = netEps[i].serverFd;
+        if (netEps[i].tls && !tlsRoom) continue;
         if (sfd >= 0) { FD_SET(sfd, &rfds); if (sfd > maxFd) maxFd = sfd; }
     }
     for (int i = 0; i < NET_MAX_CLIENTS; i++) {
@@ -378,10 +400,14 @@ void netPollOnce() {
     pmBoostAuto(false);
     netRelayWait(maxFd, &rfds, &wfds, held);
 
-    /* Accept new connections */
+    /* Accept new connections, while slots last (the rest wait in the backlog) */
     for (int ei = 0; ei < netEpCount; ei++) {
         auto& ep = netEps[ei];
         if (ep.serverFd < 0 || !FD_ISSET(ep.serverFd, &rfds)) continue;
+        bool room = false;
+        for (int i = 0; i < NET_MAX_CLIENTS && !room; i++)
+            if (netClients[i].fd < 0) room = true;
+        if (!room) break;
         if (ep.tls) {
             if (!tlsReady()) {
                 /* Refuse connection with RST so browser backs off fast */
@@ -456,7 +482,7 @@ void netPollOnce() {
             }
         }
         if (canRecv && space > 0) {
-            size_t want = space < 4096 ? space : 4096;   /* netProxyBuf size */
+            size_t want = space < NET_RELAY_TXBUF ? space : NET_RELAY_TXBUF;   /* netProxyBuf size */
             int n = c.tlsConn ? tlsRead(c.tlsConn, netProxyBuf, want)
                               : recv(c.fd, netProxyBuf, want, MSG_DONTWAIT);
             /* Close on dead peer. TLS: tlsRead maps real error/EOF to <0 and
@@ -482,7 +508,7 @@ void netPollOnce() {
             for (int rounds = 0; rounds < 4; rounds++) {
                 if (c.txOff >= c.txLen) {
                     c.txOff = c.txLen = 0;
-                    size_t n = itsRecv(c.itsHandle, c.txBuf, 4096, 0);
+                    size_t n = itsRecv(c.itsHandle, c.txBuf, NET_RELAY_TXBUF, 0);
                     if (n == 0) break;
                     c.txLen = n;
                     netTrafficOutBytes += n;
@@ -528,6 +554,7 @@ static void netItsDisconnect(int handle) {
             netClients[i].fd = -1;
             netClients[i].tlsConn = nullptr;
             netClients[i].itsHandle = -1;
+            netClientRelease(netClients[i]);
             break;
         }
     }
@@ -614,6 +641,8 @@ static int netOnDialConnect(int handle, const void* data, size_t len) {
     for (int i = 0; i < NET_MAX_CLIENTS; i++)
         if (netClients[i].fd < 0) { ci = i; break; }
     if (ci < 0) { close(fd); return -1; }
+    uint8_t* txBuf = (uint8_t*)gp_alloc(NET_RELAY_TXBUF);
+    if (!txBuf) { close(fd); return -1; }
 
     int yes = 1;
     setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &yes, sizeof(yes));
@@ -621,11 +650,10 @@ static int netOnDialConnect(int handle, const void* data, size_t len) {
     int intvl = 10; setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));
     int cnt = 3;   setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
 
-    /* Field-wise for the same reason as netAcceptOne: keep txBuf. */
     net_client_t& nc = netClients[ci];
     nc.fd = fd; nc.tlsConn = nullptr; nc.itsHandle = handle;
     nc.epIdx = -1; nc.serverTask = nullptr;
-    nc.txLen = 0; nc.txOff = 0;
+    nc.txBuf = txBuf; nc.txLen = 0; nc.txOff = 0;
     return ci;
 }
 
@@ -636,6 +664,7 @@ static void netOnDialDisconnect(int ref) {
     c.fd = -1;
     c.tlsConn = nullptr;
     c.itsHandle = -1;
+    netClientRelease(c);
 }
 
 /* ---- Task-context setup ---- */
@@ -643,10 +672,7 @@ static void netOnDialDisconnect(int ref) {
 void netRelayTaskInit(void) {
   /* Allocate the proxy buffer in task context so heap tracking attributes it
      to net, not the main task that spawned us. */
-  netProxyBuf = (uint8_t*)heap_caps_malloc(4096, MALLOC_CAP_SPIRAM);
-  /* Per-client ITS→socket staging buffers (see net_client_t::txBuf). */
-  for (int i = 0; i < NET_MAX_CLIENTS; i++)
-      netClients[i].txBuf = (uint8_t*)heap_caps_malloc(4096, MALLOC_CAP_SPIRAM);
+  netProxyBuf = (uint8_t*)gp_alloc(NET_RELAY_TXBUF);
   itsClientInit(NET_MAX_CLIENTS);
   itsServerInit();
   itsServerPortOpen(NET_PORT_TCP_DIAL, /*packetBased=*/false,

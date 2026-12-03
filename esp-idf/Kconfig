@@ -1,0 +1,53 @@
+menu "spangap: spangap-net"
+
+# Sizes default from spangap-core's SPANGAP_MEM_LEAN (no PSRAM): see its
+# "Memory profile" section.
+
+config SPANGAP_NET_MAX_CLIENTS
+    int "Concurrent inbound TCP clients"
+    range 1 32
+    default 2 if SPANGAP_MEM_LEAN
+    default 16
+    help
+        Client slots of the TCP relay, across every listening endpoint (web,
+        CLI, log). Each TLS client holds its mbedTLS buffers for its
+        lifetime, so this is also the TLS session limit. With every slot
+        taken the relay stops accepting; further connections wait in the
+        listen backlog until a slot frees.
+
+config SPANGAP_NET_RELAY_TXBUF
+    int "Relay staging buffer per client (bytes)"
+    range 1024 16384
+    default 2048 if SPANGAP_MEM_LEAN
+    default 4096
+    help
+        Each client's ITS-to-socket staging buffer, and the relay's
+        socket-to-ITS read bite. A client's buffer is held only while
+        its connection is open.
+
+config SPANGAP_NET_SCAN_CACHE
+    int "Wi-Fi scan cache (networks)"
+    range 8 128
+    default 32 if SPANGAP_MEM_LEAN
+    default 64
+    help
+        Distinct networks `net scan` remembers across a boot. Each entry is
+        36 bytes of static RAM; networks past the cache are not listed.
+
+config SPANGAP_NET_WIFI_TX_POWER_QDBM
+    int "Wi-Fi transmit-power ceiling (quarter-dBm, 0 = driver maximum)"
+    range 0 84
+    default 0
+    help
+        Default of the s.net.wifi.tx_power_qdbm setting, applied every time
+        the radio starts. A board whose radio fails to associate at full
+        power sets a ceiling here (34 is 8.5 dBm).
+
+config SPANGAP_STACK_NET
+    int "net task stack (bytes)"
+    default 6144 if SPANGAP_MEM_LEAN
+    default 8192
+    help
+        TLS handshakes run on this task.
+
+endmenu

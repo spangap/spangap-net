@@ -418,8 +418,8 @@ tls_conn_t* tlsAccept(int serverFd) {
     int flags = fcntl(fd, F_GETFL, 0);
     fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
 
-    /* Allocate connection in PSRAM */
-    auto* conn = (tls_conn_t*)heap_caps_calloc(1, sizeof(tls_conn_t), MALLOC_CAP_SPIRAM);
+    /* Allocate connection (PSRAM where there is any) */
+    auto* conn = (tls_conn_t*)gp_calloc(1, sizeof(tls_conn_t));
     if (!conn) { close(fd); handshakeInProgress = false; return nullptr; }
     conn->fd = fd;
 

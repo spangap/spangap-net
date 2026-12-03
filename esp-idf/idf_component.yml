@@ -5,6 +5,7 @@ license: "Apache-2.0"
 targets:
   - esp32s3
   - esp32p4
+  - esp32c3
   - linux
 dependencies:
   idf:
